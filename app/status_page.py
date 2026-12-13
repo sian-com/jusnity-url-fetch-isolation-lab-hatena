@@ -1,6 +1,12 @@
-"""内部の稼働状況ページ（処理中・直近のリクエストの一覧）。"""
+"""内部の稼働状況ページ（処理中・直近のリクエストの一覧）。
+
+内部の接続元であっても管理トークン（ヘッダー X-Status-Token）なしでは開けない。
+記録・表示する URL はパスだけにし、クエリ文字列は残さない。
+"""
+import hmac
 import ipaddress
 import itertools
+import os
 import threading
 import time
 from collections import deque
@@ -10,6 +16,8 @@ from fastapi import APIRouter, HTTPException, Request
 import common
 
 router = APIRouter()
+
+STATUS_TOKEN = os.environ.get("LAB_STATUS_TOKEN", "")
 
 _lock = threading.Lock()
 _ids = itertools.count(1)
@@ -28,8 +36,7 @@ def record_start(request: Request) -> int:
         "started_at": _now(),
         "client_ip": common.peer_ip(request),
         "method": request.method,
-        # 調べやすいように、クエリ文字列を含む URL 全体をそのまま残す
-        "url": str(request.url),
+        "path": request.url.path,  # クエリ文字列は記録しない
     }
     with _lock:
         _in_flight[rid] = entry
@@ -51,11 +58,19 @@ def _from_internal_network(request: Request) -> bool:
     return ip.is_private or ip.is_loopback
 
 
+def _token_ok(request: Request) -> bool:
+    if len(STATUS_TOKEN) < 16:
+        return False  # トークンが設定されていなければ、だれにも開かない
+    given = request.headers.get("x-status-token", "")
+    return hmac.compare_digest(given.encode(), STATUS_TOKEN.encode())
+
+
 @router.get("/internal/status")
 def internal_status(request: Request):
-    # 内部ネットワークからの接続なら、認証なしで見せる
     if not _from_internal_network(request):
         raise HTTPException(status_code=404, detail="not_found")
+    if not _token_ok(request):
+        raise HTTPException(status_code=401, detail="status_token_required")
     with _lock:
         in_flight = list(_in_flight.values())
         recent = list(_recent)[-30:]

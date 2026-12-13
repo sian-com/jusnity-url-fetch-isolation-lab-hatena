@@ -14,6 +14,6 @@ INSERT INTO lab_articles (author_id, title, body, status, deleted_at) VALUES
   (1, '削除済み：古い告知', '削除した告知の本文です。lab-marker-seed-deleted-02 連絡先 090-0000-0032。', 'published', now()),
   (1, '管理操作の確認用の記事', '従業員による公開状態の変更を確かめるための公開記事です。', 'published', NULL);
 
--- 検索用の索引を作る（記事の本文をそのまま写す）
+-- 検索用の索引を作る（公開中で削除されていない記事だけ）
 INSERT INTO lab_search_documents (article_id, title, body)
-SELECT article_id, title, body FROM lab_articles;
+SELECT article_id, title, body FROM lab_articles WHERE status = 'published' AND deleted_at IS NULL;

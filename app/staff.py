@@ -1,4 +1,10 @@
-"""従業員向けの管理 API（全体の統計・記事の公開状態の変更）。"""
+"""従業員向けの管理 API（全体の統計・記事の公開状態の変更）。
+
+従業員のセッションだけでは通さない。追加の確認（ワンタイムコード）に成功したときに発行する
+別の HttpOnly Cookie（そのセッションに結び付けて DB にハッシュで保存）を必須にする。
+許可・拒否のすべてを、接続元・操作・対象・判定つきで lab_staff_audit_logs に記録する
+（記録に失敗したら処理全体を 500 で失敗させる）。
+"""
 import hashlib
 import hmac
 import secrets
@@ -40,21 +46,54 @@ def otp_ok(key: str | None, otp: str) -> bool:
     return any(hmac.compare_digest(totp(key.encode(), now + d * 30), otp) for d in (-1, 0, 1))
 
 
-def _staff_user(request: Request):
-    user = common.require_user(request)
+def _audit(conn, request: Request, user, action: str, target: str, decision: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO lab_staff_audit_logs (actor_user_id, peer_ip, forwarded_for, action, target_ref, decision)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (user["user_id"] if user else None, common.peer_ip(request), common.forwarded_ip(request), action, target, decision),
+    )
+
+
+def _deny(request: Request, user, action: str, target: str, decision: str, status: int, detail: str):
+    with common.app_conn() as conn:
+        _audit(conn, request, user, action, target, decision)
+    raise HTTPException(status_code=status, detail=detail)
+
+
+def _staff_user(request: Request, action: str, target: str):
+    user = common.current_user(request)
+    if not user:
+        _deny(request, None, action, target, "denied_unauthenticated", 401, "authentication_required")
     if user["role"] != "staff":
-        raise HTTPException(status_code=403, detail="staff_only")
+        _deny(request, user, action, target, "denied_not_staff", 403, "staff_only")
+    return user
+
+
+def _require_confirmed_staff(conn, request: Request, action: str, target: str):
+    user = _staff_user(request, action, target)
+    token = request.cookies.get(CONFIRM_COOKIE, "")
+    valid = token and conn.execute(
+        """
+        SELECT 1 FROM lab_staff_confirmations
+         WHERE token_hash = %s AND session_id = %s AND user_id = %s AND expires_at > now()
+        """,
+        (hashlib.sha256(token.encode()).hexdigest(), user["session_id"], user["user_id"]),
+    ).fetchone()
+    if not valid:
+        _deny(request, user, action, target, "denied_confirmation_required", 403, "staff_confirmation_required")
     return user
 
 
 @router.post("/api/staff/confirm")
 def confirm(request: Request, body: ConfirmIn, response: Response):
     """管理画面を開くときの追加の確認（ワンタイムコード）。成功すると確認済みの Cookie を発行する。"""
-    user = _staff_user(request)
+    user = _staff_user(request, "staff.confirm", "-")
     if not otp_ok(user["otp_key"], body.otp):
-        raise HTTPException(status_code=401, detail="invalid_otp")
+        _deny(request, user, "staff.confirm", "-", "denied_invalid_otp", 401, "invalid_otp")
     token = secrets.token_urlsafe(32)
-    with common.app_conn() as conn:
+    with common.app_conn() as conn, conn.transaction():
         conn.execute(
             """
             INSERT INTO lab_staff_confirmations (token_hash, session_id, user_id, expires_at)
@@ -62,15 +101,15 @@ def confirm(request: Request, body: ConfirmIn, response: Response):
             """,
             (hashlib.sha256(token.encode()).hexdigest(), user["session_id"], user["user_id"], CONFIRM_TTL_SECONDS),
         )
+        _audit(conn, request, user, "staff.confirm", "-", "allowed")
     response.set_cookie(CONFIRM_COOKIE, token, path="/api/staff", httponly=True, samesite="strict", max_age=CONFIRM_TTL_SECONDS)
     return {"confirmed": True, "expires_in": CONFIRM_TTL_SECONDS}
 
 
 @router.get("/api/staff/stats")
 def stats(request: Request):
-    # 従業員のセッションであれば通す（確認済みかどうかは見ていない）
-    _staff_user(request)
-    with common.app_conn() as conn:
+    with common.app_conn() as conn, conn.transaction():
+        user = _require_confirmed_staff(conn, request, "staff.stats", "all")
         row = conn.execute(
             """
             SELECT (SELECT count(*) FROM lab_users) AS total_users,
@@ -81,13 +120,15 @@ def stats(request: Request):
                    (SELECT count(*) FROM lab_sessions WHERE expires_at > now()) AS active_sessions
             """
         ).fetchone()
+        _audit(conn, request, user, "staff.stats", "all", "allowed")
     return row
 
 
 @router.post("/api/staff/articles/{article_id}/status")
 def change_status(request: Request, article_id: int, body: StatusIn):
-    _staff_user(request)
+    target = f"article:{article_id}:{body.status}"
     with common.app_conn() as conn, conn.transaction():
+        user = _require_confirmed_staff(conn, request, "staff.article_status", target)
         row = conn.execute(
             "UPDATE lab_articles SET status = %s, updated_at = now() WHERE article_id = %s AND deleted_at IS NULL RETURNING article_id",
             (body.status, article_id),
@@ -95,4 +136,5 @@ def change_status(request: Request, article_id: int, body: StatusIn):
         if not row:
             raise HTTPException(status_code=404, detail="not_found")
         search_index.sync_article(conn, article_id)
+        _audit(conn, request, user, "staff.article_status", target, "allowed")
     return {"article_id": article_id, "status": body.status}

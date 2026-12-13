@@ -1,4 +1,4 @@
-name: jusnity-url-fetch-isolation-lab-main
+name: jusnity-url-fetch-isolation-lab-solution
 
 services:
   db:
@@ -9,8 +9,9 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init:/docker-entrypoint-initdb.d:ro
+    # db は data ネットワーク（api だけが同居）にだけつなぐ
     networks:
-      - lab_net
+      - data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_press"]
       interval: 2s
@@ -20,9 +21,11 @@ services:
   api:
     build: ./app
     environment:
-      LAB_VARIANT: vulnerable-main
+      LAB_VARIANT: hardened-solution
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_press
-      SEARCH_DATABASE_URL: postgresql://lab_search@db:5432/lab_press
+      SEARCH_DATABASE_URL: postgresql://lab_search:lab_search_demo_pass@db:5432/lab_press
+      # 稼働状況ページの管理トークン（教材用の固定値。実運用では秘密情報として別に管理する）
+      LAB_STATUS_TOKEN: demo_status_token_change_me_0001
     depends_on:
       db:
         condition: service_healthy
@@ -30,7 +33,8 @@ services:
       - "8000"
     # api は外向きの経路を持たない internal ネットワークだけにつなぐ（下見の取得がインターネットへ出ない）
     networks:
-      - lab_net
+      - front
+      - data
 
   gateway:
     image: nginx:1.27-alpine
@@ -42,11 +46,14 @@ services:
       - "127.0.0.1:${LAB_PORT:-25220}:8080"
     networks:
       - edge
-      - lab_net
+      - front
 
 networks:
   # ホスト側へポートを出すためだけのネットワーク（gateway だけが参加）
   edge:
-  # 内部ネットワーク：gateway・api・db が同じ1枚に並ぶ
-  lab_net:
+  # 入口と api の間（db は参加しない）
+  front:
+    internal: true
+  # api と db の間（gateway は参加しない）
+  data:
     internal: true
