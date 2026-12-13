@@ -2,8 +2,10 @@
 
 従業員のセッションだけでは通さない。追加の確認（ワンタイムコード）に成功したときに発行する
 別の HttpOnly Cookie（そのセッションに結び付けて DB にハッシュで保存）を必須にする。
-許可・拒否のすべてを、接続元・操作・対象・判定つきで lab_staff_audit_logs に記録する
-（記録に失敗したら処理全体を 500 で失敗させる）。
+許可・拒否の判定を、接続元・操作・対象・判定つきで lab_staff_audit_logs に記録する
+（記録に失敗したら処理全体を 500 で失敗させる）。対象の記事が無いときの 404 と、URL に
+セッション識別子があるときの 400 も拒否として記録する。本文やパスの形式が不正な要求（422）と、
+存在しないパス・メソッドは、この判定に入る前に止まるため記録の対象外。
 """
 import hashlib
 import hmac
@@ -63,7 +65,11 @@ def _deny(request: Request, user, action: str, target: str, decision: str, statu
 
 
 def _staff_user(request: Request, action: str, target: str):
-    user = common.current_user(request)
+    try:
+        user = common.current_user(request)
+    except HTTPException as exc:
+        # URL にセッション識別子がある（sessions.py が 400 で拒否）。だれの要求かは確かめずに記録する
+        _deny(request, None, action, target, "denied_session_in_url", exc.status_code, exc.detail)
     if not user:
         _deny(request, None, action, target, "denied_unauthenticated", 401, "authentication_required")
     if user["role"] != "staff":
@@ -134,7 +140,8 @@ def change_status(request: Request, article_id: int, body: StatusIn):
             (body.status, article_id),
         ).fetchone()
         if not row:
-            raise HTTPException(status_code=404, detail="not_found")
+            # 確認済みの従業員でも対象が無い（存在しない・削除済み）。別の接続で記録するので、取り消されずに残る
+            _deny(request, user, "staff.article_status", target, "denied_not_found", 404, "not_found")
         search_index.sync_article(conn, article_id)
         _audit(conn, request, user, "staff.article_status", target, "allowed")
     return {"article_id": article_id, "status": body.status}

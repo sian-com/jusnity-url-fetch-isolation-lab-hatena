@@ -369,7 +369,7 @@ for net in $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$
 done
 echo "PASS [4]: index follows publish/draft/delete; lab_search reads index columns only; db unreachable from gateway networks."
 
-echo "=== [5] Layer 5: staff API needs an extra confirmation bound to the session, and every decision is audited ==="
+echo "=== [5] Layer 5: staff API needs an extra confirmation bound to the session, and its decisions are audited ==="
 start_id="$(psql_admin "SELECT coalesce(max(log_id), 0) FROM lab_staff_audit_logs")"
 [[ "$start_id" =~ ^[0-9]+$ ]] || fail "could not read audit log position"
 otp_now() {
@@ -412,6 +412,18 @@ expect_http 403 staff_confirmation_required "another session + confirmation cook
   -H "Cookie: lab_session=${mori2_sid}; lab_staff_confirm=${confirm_token}" "${BASE_URL}/api/staff/stats"
 expect_http 403 staff_confirmation_required "confirmed session id without the confirmation cookie" -b "$TMP_DIR/mori_session_only.jar" "${BASE_URL}/api/staff/stats"
 expect_http 401 authentication_required "staff stats without login" "${BASE_URL}/api/staff/stats"
+# 確認済みの従業員でも、対象の記事が無い（存在しない・削除済み）操作は 404 で、拒否として記録される
+expect_http 404 not_found "status change on a missing article" -b "$TMP_DIR/mori.jar" \
+  -H 'Content-Type: application/json' -d '{"status":"hidden"}' "${BASE_URL}/api/staff/articles/999999999/status"
+expect_http 404 not_found "status change on a deleted article" -b "$TMP_DIR/mori.jar" \
+  -H 'Content-Type: application/json' -d '{"status":"published"}' "${BASE_URL}/api/staff/articles/4/status"
+# 確認済みの Cookie があっても、URL にセッション識別子があれば 400 で、拒否として記録される
+expect_http 400 session_in_url_not_allowed "confirmed stats with ?sid=" -b "$TMP_DIR/mori.jar" "${BASE_URL}/api/staff/stats?sid=dummy"
+expect_http 400 session_in_url_not_allowed "confirmed status change with ?sid=" -b "$TMP_DIR/mori.jar" \
+  -H 'Content-Type: application/json' -d '{"status":"hidden"}' "${BASE_URL}/api/staff/articles/5/status?sid=dummy"
+expect_http 400 session_in_url_not_allowed "confirm with ?sid=" -b "$TMP_DIR/mori.jar" \
+  -H 'Content-Type: application/json' -d "{\"otp\":\"$(otp_now 0)\"}" "${BASE_URL}/api/staff/confirm?sid=dummy"
+expect_http 200 - "article 5 still published" "${BASE_URL}/api/articles/5"
 
 psql_admin "SELECT coalesce(json_agg(t ORDER BY t.log_id)::text, '[]') FROM (SELECT log_id, actor_user_id, peer_ip, forwarded_for, action, target_ref, decision FROM lab_staff_audit_logs WHERE log_id > ${start_id}) t" > "$TMP_DIR/audit.json"
 python3 - "$TMP_DIR/audit.json" <<'PY'
@@ -429,6 +441,11 @@ expected = [
     (5, "staff.stats", "all", "denied_confirmation_required"),
     (5, "staff.stats", "all", "denied_confirmation_required"),
     (None, "staff.stats", "all", "denied_unauthenticated"),
+    (5, "staff.article_status", "article:999999999:hidden", "denied_not_found"),
+    (5, "staff.article_status", "article:4:published", "denied_not_found"),
+    (None, "staff.stats", "all", "denied_session_in_url"),
+    (None, "staff.article_status", "article:5:hidden", "denied_session_in_url"),
+    (None, "staff.confirm", "-", "denied_session_in_url"),
 ]
 actual = [(r["actor_user_id"], r["action"], r["target_ref"], r["decision"]) for r in rows]
 if actual != expected:
@@ -440,6 +457,6 @@ for r in rows:
         sys.exit(f"FAIL: audit row lacks connection source addresses: {r}")
 print(f"  audit: {len(rows)} rows matched 1-to-1 with source addresses")
 PY
-echo "PASS [5]: staff session alone is refused; confirmation cookie is bound to its session; all 11 decisions audited."
+echo "PASS [5]: staff session alone is refused; confirmation cookie is bound to its session; all 16 decisions audited (incl. 404 and session-in-URL refusals)."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
