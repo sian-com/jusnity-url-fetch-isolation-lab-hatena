@@ -1,0 +1,52 @@
+name: jusnity-url-fetch-isolation-lab-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_press
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - lab_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_press"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./app
+    environment:
+      LAB_VARIANT: vulnerable-main
+      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_press
+      SEARCH_DATABASE_URL: postgresql://lab_search@db:5432/lab_press
+    depends_on:
+      db:
+        condition: service_healthy
+    expose:
+      - "8000"
+    # api は外向きの経路を持たない internal ネットワークだけにつなぐ（下見の取得がインターネットへ出ない）
+    networks:
+      - lab_net
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:${LAB_PORT:-25220}:8080"
+    networks:
+      - edge
+      - lab_net
+
+networks:
+  # ホスト側へポートを出すためだけのネットワーク（gateway だけが参加）
+  edge:
+  # 内部ネットワーク：gateway・api・db が同じ1枚に並ぶ
+  lab_net:
+    internal: true
